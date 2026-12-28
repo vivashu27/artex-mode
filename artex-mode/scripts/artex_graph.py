@@ -375,13 +375,24 @@ def _poc_gate_blockers(st, root, n):
     return out
 
 
+def _overstated(n):
+    """A severity above what the vector supports. Below it is allowed: a finding may be amended down."""
+    order = ("none", "info", "low", "medium", "high", "critical")
+    band = n.get("cvss_band")
+    if band and order.index(n.get("severity") or "info") > max(order.index(band), 1):
+        return "severity %s is above its CVSS vector (%s %.1f)" % (n["severity"], band, n.get("cvss_score") or 0.0)
+    return ""
+
+
 def review_blockers(st, root, n):
-    """Everything that stops a finding from being verified or shipped."""
+    """Everything that stops a finding from being verified or shipped. Holds for
+    a verified finding too: verification lasts only while this list is empty."""
     out = []
     if n.get("status") == "rejected":
         out.append("finding is marked rejected (false positive)")
-    if n.get("status") == "verified":
-        return out
+    over = _overstated(n)
+    if over:
+        out.append(over)
     sp = scope_problem(st, n)
     if sp:
         out.append(sp)
@@ -417,6 +428,47 @@ def review_blockers(st, root, n):
     if dup:
         out.append("duplicate of %s (same class + asset + endpoint/title); merge evidence" % dup)
     return out
+
+
+def reopen_if_broken(st, root, n, why=""):
+    """Call after any change to a finding: a verification that no longer holds is withdrawn. Returns the reason."""
+    if n.get("status") != "verified":
+        return ""
+    why = why or "; ".join(review_blockers(st, root, n))
+    if why:
+        n["status"] = "open"
+        n["verified"] = False
+    return why
+
+
+def report_findings(st, root, fid=None, include_unverified=False):
+    """The findings a report may carry, highest score first. Every report format goes through here."""
+    out = []
+    for n in ([node(st, fid)] if fid else st["nodes"].values()):
+        if not n or n["type"] != "finding" or n.get("status") == "rejected":
+            continue
+        if not include_unverified:
+            if n.get("status") != "verified":
+                continue
+            blocks = review_blockers(st, root, n)
+            if blocks:
+                print("HELD BACK %s: %s" % (n["id"], "; ".join(blocks)), file=sys.stderr)
+                continue
+        out.append(n)
+    out.sort(key=lambda n: (-(n.get("cvss_score") or 0), n["id"]))
+    return out
+
+
+def finding_record(st, n):
+    """One finding as the report builders read it. Every key is always present,
+    so a builder that asks for a wrong name fails instead of rendering a blank."""
+    rec = {k: n.get(k) or "" for k in (
+        "id", "title", "status", "severity", "cls", "impact", "measured", "proof_basis", "counterevidence",
+        "cvss_vector", "cvss_band", "poc", "repro", "verified_by", "verified_at")}
+    rec.update({k: n.get(k) or [] for k in ("evidence", "poc_prereqs", "poc_steps", "code_locs")})
+    rec["cvss_score"] = n.get("cvss_score")
+    rec["assets"] = [st["assets"].get(a, {}).get("value", a) for a in n.get("assets") or []]
+    return rec
 
 
 def _add_asset_state(st, atype, value, parent, source, actor):
@@ -496,8 +548,6 @@ def cmd_init(a):
             "created": now(),
             "mode": mode,
             "sources": sources,
-            "verification": {"require_poc": True, "require_control": True,
-                             "independent_verifier": True},
             "budget": {"rounds_max": a.rounds, "intents_per_worker": a.intents_per_worker},
         },
         "counters": {k: 0 for k in NODE_PREFIX},
@@ -841,6 +891,8 @@ def cmd_amend(a):
     if not changes:
         die("nothing to amend: pass --impact, --severity, --title or --cvss-vector")
 
+    root = ws_paths(a.workspace)["root"]
+
     def fn(st):
         n = node(st, a.id)
         if not n or n["type"] != "finding":
@@ -850,10 +902,13 @@ def cmd_amend(a):
         n.setdefault("amendments", []).append(
             {"ts": now(), "actor": a.actor, "note": a.note or "",
              "from": before, "to": changes})
-        return {"action": "finding.amend", "id": a.id, "changes": changes}
+        why = reopen_if_broken(st, root, n, "claim amended by its own author" if a.actor == n.get("actor") else "")
+        return {"action": "finding.amend", "id": a.id, "changes": changes, "reopened": why}
 
     out = mutate(a.workspace, a.actor, fn)
     print("%s amended: %s" % (out["id"], ", ".join(sorted(out["changes"]))))
+    if out["reopened"]:
+        print("%s REOPENED: %s" % (out["id"], out["reopened"]))
 
 
 def _asset_label(st, aid):
@@ -965,7 +1020,7 @@ def cmd_show(a):
         v = n.get(k)
         if v:
             print("%-8s: %s" % (k[:8], v))
-    kids = [e["to"] for e in st["edges"] if e.get("frm") == n["id"] and e.get("rel") in ("produced", "hinted")]
+    kids = [e["to"] for e in st["edges"] if e["from"] == n["id"] and e["type"] in EDGE_BY_CHILD.values()]
     if kids:
         print("children: " + ", ".join(kids))
     if n.get("amendments"):
@@ -978,25 +1033,21 @@ def cmd_show(a):
 
 
 def cmd_render(a):
+    if a.json and a.include_unverified:
+        die("--json feeds the report builders and carries verified findings only")
     st = read_state(a.workspace)
-    findings = ([node(st, a.id)] if a.id else
-                [n for n in st["nodes"].values() if n["type"] == "finding"])
-    findings = [n for n in findings if n]
-    if not getattr(a, "include_unverified", False):
-        findings = [n for n in findings if n.get("verified") or n.get("status") == "verified"]
-    if not findings:
+    findings = report_findings(st, ws_paths(a.workspace)["root"], a.id, a.include_unverified)
+    if not findings and not a.json:
         die("no verified finding to render (use --include-unverified for drafts)")
-    findings = [n for n in findings if n.get("status") != "rejected"]
-    findings.sort(key=lambda n: (-(n.get("cvss_score") or 0), n["id"]))
     head = ["# Finding drafts", "",
             "Generated %s from graph/state.json (%s findings)." % (
-                now(), "verified only" if not getattr(a, "include_unverified", False) else "including unverified"),
+                now(), "verified only" if not a.include_unverified else "including unverified"),
             "Every TODO below is a hole in the client pack: fill it before the report ships.",
             ""]
     body = []
     for n in findings:
         body.append(finding_block(st, n))
-    text = "\n".join(head + body)
+    text = json.dumps([finding_record(st, n) for n in findings], indent=1) if a.json else "\n".join(head + body)
     if a.out:
         path = a.out if os.path.isabs(a.out) else os.path.join(a.workspace, a.out)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1026,13 +1077,17 @@ def cmd_verify(a):
             die("verifier must be independent of the worker that wrote the finding "
                 "(finding actor=%s, verify actor=%s)" % (n.get("actor"), a.actor))
         ev_items = [x.strip() for x in (a.evidence or "").split(",") if x.strip()]
+        gate = n.get("poc_gate") or {}
+        cited = {os.path.realpath(os.path.join(root, x)) for x in
+                 (n.get("evidence") or []) + [gate.get("attack_evidence"), gate.get("control_evidence")] if x}
         for ev in ev_items:
             if not _exists_in_workspace(root, ev):
                 die("verify evidence missing or empty: %s" % ev)
+            if os.path.realpath(os.path.join(root, ev)) in cited:
+                die("verify evidence is already on the finding, not a fresh replay: %s" % ev)
         blocks = review_blockers(st, root, n)
         if blocks:
             die("verify blocked: " + "; ".join(blocks))
-        gate = n.get("poc_gate") or {}
         n["verified"] = True
         n["verified_by"] = a.actor
         n["verified_at"] = now()
@@ -1081,6 +1136,7 @@ def cmd_reject(a):
         if n.get("verified") and not a.force:
             die("finding %s is already verified; use --force only to retract a bad verification" % a.id)
         n["status"] = "rejected"
+        n["verified"] = False
         n["rejected"] = True
         n["rejected_at"] = now()
         n["rejected_by"] = a.actor
@@ -1113,6 +1169,8 @@ def cmd_poc_run(a):
         die("no finding %s" % a.id)
     if n.get("status") == "rejected":
         die("finding %s is rejected (false positive); not running a PoC for it" % a.id)
+    if scope_problem(st, n):
+        die("not running a PoC for %s: %s" % (a.id, scope_problem(st, n)))
     script = a.script if os.path.isabs(a.script) else os.path.join(root, a.script)
     script = os.path.abspath(script)
     if not (script == root or script.startswith(root + os.sep)):
@@ -1159,8 +1217,11 @@ def cmd_poc_run(a):
             "secret_env_names": sorted(secret_env.keys()),
             "header": header,
         }
-        return {"action": "finding.poc_run", "id": a.id, "passed": passed}
-    mutate(a.workspace, a.actor, fn)
+        return {"action": "finding.poc_run", "id": a.id, "passed": passed,
+                "reopened": reopen_if_broken(state, root, f)}
+    out = mutate(a.workspace, a.actor, fn)
+    if out["reopened"]:
+        print("%s REOPENED: %s" % (a.id, out["reopened"]))
     if passed:
         print("POC PASS %s  attack=%s  control=%s" % (a.id, attack_ev, control_ev))
         return
@@ -1448,6 +1509,9 @@ def cmd_validate(a):
                 if n["type"] == "fact" and not n.get("source"):
                     warns.append("fact %s has no source (read as inference)" % n["id"])
                 if n["type"] == "finding":
+                    if n.get("verified"):
+                        for b in review_blockers(st, p["root"], n):
+                            warns.append("finding %s verified but %s" % (n["id"], b))
                     if not n.get("evidence"):
                         warns.append("finding %s has no evidence path" % n["id"])
                     if n.get("severity") in ("high", "critical") and not n.get("measured"):
@@ -1463,19 +1527,8 @@ def cmd_validate(a):
                                         n.get("cvss_score") or 0.0))
                     if not n.get("impact"):
                         warns.append("finding %s has no impact sentence" % n["id"])
-                    if n.get("verified") and not n.get("poc_steps"):
-                        warns.append("finding %s verified without --poc-step: the report cannot "
-                                     "show a reader how to reproduce it" % n["id"])
-                    if n.get("verified"):
-                        gate = n.get("poc_gate") or {}
-                        for b in _poc_gate_blockers(st, p["root"], n):
-                            warns.append("finding %s verified but %s" % (n["id"], b))
-                        if (n.get("proof_basis") or "") not in ("executed-live", "executed-lab"):
-                            warns.append("finding %s verified with proof-basis %r" %
-                                         (n["id"], n.get("proof_basis") or "none"))
-                        if (n.get("actor") or "") == (n.get("verified_by") or ""):
-                            warns.append("finding %s was self-verified by %s" %
-                                         (n["id"], n.get("actor")))
+                    if n.get("verified") and (n.get("actor") or "") == (n.get("verified_by") or ""):
+                        warns.append("finding %s was self-verified by %s" % (n["id"], n.get("actor")))
                     if n.get("status") == "rejected" and not n.get("reject_reason"):
                         warns.append("finding %s rejected without a reason" % n["id"])
                     for loc in n.get("code_locs") or []:
@@ -1483,8 +1536,6 @@ def cmd_validate(a):
                         rel = str(loc).split(":", 1)[0]
                         if roots and not any(os.path.isfile(os.path.join(r, rel)) for r in roots):
                             warns.append("finding %s cites missing code location %s" % (n["id"], loc))
-                    if st.get("engagement", {}).get("mode") == "whitebox" and n.get("verified") and not n.get("code_locs"):
-                        warns.append("whitebox finding %s verified without a code location" % n["id"])
                 if n["type"] == "goal" and n["status"] == "met" and not n.get("evidence"):
                     warns.append("goal %s met without evidence" % n["id"])
             for cid, kind in coverage_gaps(st):
@@ -1641,6 +1692,8 @@ def main():
     sp.add_argument("--out", help="write here (relative to the workspace) instead of stdout")
     sp.add_argument("--include-unverified", dest="include_unverified", action="store_true",
                     help="draft mode: include unverified/rejected? rejected never included")
+    sp.add_argument("--json", action="store_true",
+                    help="verified findings as records for the HTML, CSV and docx builders (--out reports/findings.json)")
     sp.set_defaults(fn=cmd_render)
 
     sp = sub.add_parser("coverage", help="record what was examined per risk class (incl. negative)")

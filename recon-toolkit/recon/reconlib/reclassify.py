@@ -9,24 +9,18 @@ Base classification comes from scope.txt. On top of that two derivations apply:
 import json
 
 from . import canon
-from .db import attrs_of, now
+from .coverage import follow_scope
+from .db import attrs_of
 
 LINK_RELS = ("links_to", "redirects_to", "mentions")
 INHERIT_RELS = ("resolves_to", "has_service", "serves_url")
 RANK = {"out": 3, "in": 2, "derived": 1, "unknown": 0}
 
 
-def _link_apexes(scope, cfg):
-    a = cfg.get("link_scope_apexes")
-    if a:
-        return set(canon.canon_domain(x) for x in a if canon.canon_domain(x))
-    return set(scope.roots())
-
-
 def reclassify(conn, scope, cfg, log=None):
     link_on = cfg.get("link_scope", True)
     depth = int(cfg.get("link_scope_depth", 1))
-    apexes = _link_apexes(scope, cfg)
+    apexes = scope.link_apexes(cfg)
     rows = conn.execute("SELECT id, type, canonical, scope_status, attrs FROM assets").fetchall()
     status, hop, old, via = {}, {}, {}, {}
     for r in rows:
@@ -92,7 +86,6 @@ def reclassify(conn, scope, cfg, log=None):
         if not changed:
             break
 
-    ts = now()
     canon_by_id = {r["id"]: r["canonical"] for r in rows}
     stats = {"to_in": 0, "to_derived": 0, "to_unknown": 0, "to_out": 0, "unchanged": 0}
     for r in rows:
@@ -114,15 +107,7 @@ def reclassify(conn, scope, cfg, log=None):
             stats["unchanged"] += 1
             if a != attrs_of(r):
                 conn.execute("UPDATE assets SET attrs=? WHERE id=?", (json.dumps(a, sort_keys=True), r["id"]))
-    # coverage follows scope
-    conn.execute("UPDATE coverage SET status='excluded', detail='scope_unknown', updated_at=? WHERE status IN ('pending','failed','skipped') "
-                 "AND asset_id IN (SELECT id FROM assets WHERE scope_status='unknown')", (ts,))
-    conn.execute("UPDATE coverage SET status='excluded', detail='out_of_scope', updated_at=? WHERE status IN ('pending','failed','skipped') "
-                 "AND asset_id IN (SELECT id FROM assets WHERE scope_status='out')", (ts,))
-    conn.execute("UPDATE coverage SET status='pending', detail='re-queued: scope now in/derived', updated_at=? WHERE status='excluded' "
-                 "AND detail IN ('scope_unknown','out_of_scope') AND asset_id IN (SELECT id FROM assets WHERE scope_status IN ('in','derived'))", (ts,))
-    conn.execute("UPDATE coverage SET status='negative', detail='unresolved', updated_at=? WHERE step IN ('probe','urls') AND status='pending' "
-                 "AND asset_id IN (SELECT asset_id FROM coverage WHERE step='resolve' AND status='negative')", (ts,))
+    follow_scope(conn)
     conn.commit()
     if log and (stats["to_in"] or stats["to_derived"] or stats["to_unknown"] or stats["to_out"]):
         log(f"reclassify: in+{stats['to_in']} derived+{stats['to_derived']} unknown+{stats['to_unknown']} out+{stats['to_out']} "

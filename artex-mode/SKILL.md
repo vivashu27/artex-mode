@@ -306,7 +306,8 @@ existing one in new words is how a stale conclusion survives into the report.
   into a Low.
 - `amend --id dN --impact "..." --severity low --note "<why>"` is the only way to
   correct a claim. It journals the before and after. Never add a second finding
-  to soften the first.
+  to soften the first. An amend by the finding's own author, or one that leaves the
+  severity above its vector, re-opens a verified finding.
 
 **Argue the other side before reporting.** Try to kill the candidate along five
 axes: reachability (can a real attacker get there?), preconditions (does it need
@@ -684,6 +685,9 @@ These reject a plausible-looking call, and each failure burns a round trip:
 - `render [--id dN] [--out path] [--include-unverified]` writes verified
   client-pack block(s) by default and leaves a visible TODO wherever the record
   is incomplete; `show --id dN --pack` prints one node with the same block.
+  `render --json --out reports/findings.json` is the export the HTML, CSV and docx
+  builders read. A verified finding that no longer passes the gate is printed as
+  `HELD BACK` and left out.
 - `poc-run --id dN --script pocs/dN/poc.py [--env K=V] [--secret-env NAME=path]`
   lints then runs attack + control; exit 2 on failure. `review --id dN` prints
   blockers; `reject --id dN --reason ...` marks a false positive.

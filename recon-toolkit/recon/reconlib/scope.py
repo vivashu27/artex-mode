@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from . import canon
+from .db import attrs_of
 
 
 class Rule:
@@ -101,6 +102,13 @@ def parse_scope_file(path):
     return rules
 
 
+def url_prefix(pattern):
+    """The string every URL covered by a URL rule starts with. A rule without a path keeps its '/', so
+    https://app.example.com/ never covers https://app.example.com.evil.net/."""
+    base = pattern.rstrip("/")
+    return base + "/" if base.count("/") == 2 else base
+
+
 class Scope:
     def __init__(self, rules, wildcard_includes_apex=True):
         self.rules = [r for r in rules if r.kind != "invalid"]
@@ -160,6 +168,11 @@ class Scope:
             return bool(cu) and cu[1] == d
         return False
 
+    def link_apexes(self, cfg):
+        """Domains link scope may derive hosts under."""
+        custom = {canon.canon_domain(x) for x in cfg.get("link_scope_apexes") or []} - {None}
+        return custom or set(self.roots())
+
     def classify_domain(self, domain):
         d = canon.canon_domain(domain)
         if not d:
@@ -192,12 +205,14 @@ class Scope:
         if not cu:
             return ("unknown", None)
         curl, host, port, scheme = cu
-        # explicit URL rules (prefix match) take priority
+        # explicit URL rules (prefix match) beat host 'in' rules; an 'out' rule for the URL or its host beats both
+        addr = ipaddress.ip_address(host) if canon.canon_ip(host) else None
         best_in = None
         for r in self.rules:
-            if r.kind != "url":
-                continue
-            if curl.startswith(r.pattern.rstrip("/")):
+            if r.direction == "out" and (addr in r._net if addr and r._net else
+                                         r.kind in ("wildcard", "domain") and self._domain_matches(r, host)):
+                return ("out", r)
+            if r.kind == "url" and curl.startswith(url_prefix(r.pattern)):
                 if r.direction == "out":
                     return ("out", r)
                 if best_in is None or len(r.pattern) > len(best_in.pattern):
@@ -221,6 +236,34 @@ class Scope:
                 return self.classify_ip(host)
             return self.classify_domain(host)
         return ("unknown", None)
+
+
+def may_contact(ctx, url, referrer=None):
+    """The one decision on sending traffic to `url`. A scope rule decides first ('out' always wins), then the status
+    the ledger already derived for the URL or its host. Link scope applies only to a link found on `referrer`, a page
+    this run was itself allowed to visit."""
+    cu = canon.canon_url(url)
+    if not cu:
+        return False
+    status = ctx.scope.classify_url(url)[0]
+    if status != "unknown":
+        return status == "in"
+    known = {r["scope_status"] for r in ctx.conn.execute(
+        "SELECT scope_status FROM assets WHERE (type='url' AND canonical=?) OR (type IN ('domain','ip') AND canonical=?)", (cu[0], cu[1]))}
+    if "out" in known:
+        return False
+    if known & {"in", "derived"}:
+        return True
+    ref = canon.canon_url(referrer) if referrer else None
+    apexes = ctx.scope.link_apexes(ctx.cfg)
+    if not ref or not ctx.cfg.get("link_scope", True) or canon.apex_of(cu[1], apexes) not in apexes:
+        return False
+    if cu[1] == ref[1]:
+        return True
+    row = ctx.conn.execute("SELECT scope_status, attrs FROM assets WHERE type='url' AND canonical=?", (ref[0],)).fetchone()
+    if not row or row["scope_status"] not in ("in", "derived"):
+        return False        # the referrer was itself reached by link this run; reclassify settles its hop before the next round
+    return (attrs_of(row).get("link_hop") or 0) < int(ctx.cfg.get("link_scope_depth", 1))
 
 
 def load_scope(conn, wildcard_includes_apex=True):

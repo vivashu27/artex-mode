@@ -240,10 +240,12 @@ def _finish_run(conn, rid, status):
     conn.commit()
 
 
-def _pending_counts(conn):
-    q = ("SELECT c.step, COUNT(*) FROM coverage c JOIN assets a ON a.id=c.asset_id WHERE c.status='pending' "
-         "AND a.scope_status IN ('in','derived') AND c.step IN ('resolve','ports','probe','browse','urls','js','screenshot') GROUP BY c.step")
-    return {r[0]: r[1] for r in conn.execute(q)}
+def _pending_counts(conn, cfg):
+    """{step: count}. Only 'pending': a failed or skipped tool waits for the next run instead of being retried every round."""
+    out = {}
+    for (_type, step), n in covm.owed(conn, cfg, ("pending",)).items():
+        out[step] = out.get(step, 0) + n
+    return out
 
 
 def cmd_run(a):
@@ -280,11 +282,12 @@ def cmd_run(a):
         if a.until_complete:
             max_rounds = max(max_rounds, 12)
         prev_owed = None
+
+        def in_this_run(step):
+            name, _, role = step.partition("@")
+            return ("screenshots" if name == "screenshot" else name) in stages and (not role or role in ctx.sessions)
         for rnd in range(2, max_rounds + 1):
-            pend = _pending_counts(conn)
-            pend = {k: v for k, v in pend.items() if (k in ("resolve", "ports", "probe", "browse", "urls", "js", "screenshot") or (k.startswith("browse@") and "browse" in stages and k[7:] in ctx.sessions)) and
-                    (k != "screenshot" or "screenshots" in stages) and (k != "urls" or "urls" in stages) and (k != "browse" or "browse" in stages) and (k != "js" or "js" in stages) and
-                    (k != "ports" or "ports" in stages) and (k != "probe" or "probe" in stages) and (k != "resolve" or "resolve" in stages)}
+            pend = {k: v for k, v in _pending_counts(conn, cfg).items() if in_this_run(k)}
             if not pend or not loop_stages:
                 break
             owed_now = sum(pend.values())
@@ -296,7 +299,7 @@ def cmd_run(a):
             for s in loop_stages:
                 stagesm.STAGE_FUNCS[s](ctx)
                 reclm.reclassify(conn, sc, cfg, log=ctx.log)
-        left = _pending_counts(conn)
+        left = _pending_counts(conn, cfg)
         if left:
             ctx.log(f"still pending after rounds (run again to continue): {left}", "WARN")
     except KeyboardInterrupt:
@@ -347,7 +350,7 @@ def cmd_status(a):
 
 def cmd_gaps(a):
     d, conn, cfg = open_program(a.program)
-    g = covm.gaps(conn)
+    g = covm.gaps(conn, cfg)
     if a.json:
         print(json.dumps(g, indent=2, default=str))
         return
@@ -585,6 +588,7 @@ def cmd_verify(a):
         ("hosts resolved",        "domain",  "resolve",    "in-scope hostnames with a DNS answer or a recorded negative"),
         ("hosts probed",          "domain",  "probe",      "resolved hosts probed on all configured ports"),
         ("ips port-scanned",      "ip",      "ports",      "in/derived IPs scanned (skipped when ports stage not run)"),
+        ("ips probed",            "ip",      "probe",      "in/derived IPs probed over HTTP"),
         ("services probed",       "service", "probe",      "host:port services probed over HTTP"),
         ("pages browsed",         "url",     "browse",     "pages loaded in the real browser with requests captured"),
         ("archive urls per host", "domain",  "urls",       "gau/wayback harvest per in-scope host"),
@@ -595,16 +599,18 @@ def cmd_verify(a):
         checks.append(("screenshots", "url", "screenshot", "live URLs screenshotted"))
     for st in covm.session_steps(conn):
         checks.append((f"pages browsed as {st[7:]}", "url", st, f"logged-in browse (role {st[7:]}); `recon login` if expired"))
+    owed_by_step = covm.owed(conn, cfg)
+    listed = {(typ, step) for _, typ, step, _ in checks}
+    checks += [(f"{typ} {step}", typ, step, "") for typ, step in sorted(set(owed_by_step) - listed)]
     print(f"\n{'check':24s} {'done':>6s} {'neg':>6s} {'owed':>6s}  note")
     for label, typ, step, note in checks:
         q = ("SELECT c.status, COUNT(*) FROM coverage c JOIN assets a ON a.id=c.asset_id WHERE a.type=? AND c.step=? "
              "AND a.scope_status IN ('in','derived') GROUP BY c.status")
         cnt = {r[0]: r[1] for r in conn.execute(q, (typ, step))}
         done, neg = cnt.get("done", 0), cnt.get("negative", 0)
-        owed = cnt.get("pending", 0) + cnt.get("failed", 0) + cnt.get("skipped", 0)
+        owed = owed_by_step.get((typ, step), 0)
         if step == "ports" and not cfg.get("ports_enabled", True):
             note = "disabled in config (ports_enabled=false) - web-only program"
-            owed = 0
         elif step == "ports" and not cnt:
             note = "ports stage never run"
         owed_total += owed
@@ -826,7 +832,7 @@ def cmd_report(a):
     if not last:
         sys.exit("no finished runs")
     prev = dbm.previous_run_id(conn, last["id"])
-    g = covm.gaps(conn)
+    g = covm.gaps(conn, cfg)
     rep = exportm.render_report(conn, a.program, last["id"], prev, g)
     (d / "latest_report.md").write_text(rep)
     print(rep)

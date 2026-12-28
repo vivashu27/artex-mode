@@ -23,6 +23,7 @@ import whitebox_map  # noqa: E402
 FIXTURE = HERE / "fixtures" / "whitebox_app"
 GRAPH = SCRIPTS / "artex_graph.py"
 INIT = SCRIPTS / "init_workspace.sh"
+BUILDER = ROOT / "artex-mode" / "templates" / "html-report-builder.py"
 
 
 def run_g(ws, *args, env=None):
@@ -195,6 +196,135 @@ class WhiteboxTest(unittest.TestCase):
                 self.assertIn(fid, out_all.stdout)
                 self.assertIn("Code locations", out_verified.stdout)
                 self.assertIn("Executable POC", out_verified.stdout)
+
+
+class VerifiedWorkspace(unittest.TestCase):
+    """Starts from one finding (d1, written by w1) that has just been verified."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="artex-gate-")
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name) / "ws"
+        subprocess.run(["bash", str(INIT), "acme.test", "2", "acme.test", str(self.ws)], check=True, capture_output=True)
+        self.ok("asset-add", "--type", "root_domain", "--value", "acme.test")
+        self.ok("asset-add", "--type", "root_domain", "--value", "other.test")
+        self.finding("BOLA on /v1/users", "--code-loc", "app.py:3")
+        self.poc("d1")
+        self.ok("poc-run", "--id", "d1", "--script", "pocs/d1/poc.py")
+        self.verify("d1")
+
+    def g(self, *args):
+        return run_g(self.ws, *args)
+
+    def ok(self, *args):
+        r = self.g(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def file(self, name, text="x\n"):
+        p = self.ws / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return name
+
+    def finding(self, title, *extra, asset="a1", severity="high"):
+        self.ok("add", "--type", "finding", "--title", title, "--asset", asset, "--severity", severity, "--class", "CWE-639",
+                "--impact", "reads another tenant", "--measured", "2 of 2", "--proof-basis", "executed-live",
+                "--cvss-vector", "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "--poc-prereq", "PREREQ-MARKER",
+                "--poc-step", "STEP-MARKER -> 200", "--evidence", self.file("evidence/raw/worker.txt"), "--actor", "w1", *extra)
+
+    def poc(self, fid, attack="POC-CONFIRMED"):
+        self.file(f"pocs/{fid}/poc.py", f"# POC: demo\n# FINDING: {fid}\n# TARGET: https://acme.test\n# PREREQUISITES: none\n"
+                  "# EXPECTED: 200\n# STOP: once\n# markers: POC-CONFIRMED POC-CONTROL-CLEAN\nimport os\n"
+                  f"print('{attack}' if os.environ.get('POC_MODE') == 'attack' else 'POC-CONTROL-CLEAN')\n")
+
+    def verify(self, fid, name="evidence/parsed/replay.txt"):
+        return self.ok("verify", "--id", fid, "--evidence", self.file(name), "--repro", "curl x", "--actor", "verifier")
+
+    def reported(self):
+        return [f["id"] for f in json.loads(self.ok("render", "--json").stdout)]
+
+
+class VerifiedStaysTrueTest(VerifiedWorkspace):
+    def test_a_later_failing_poc_reopens_the_finding(self):
+        self.assertEqual(self.reported(), ["d1"])
+        self.poc("d1", attack="nothing happened")
+        self.assertEqual(self.g("poc-run", "--id", "d1", "--script", "pocs/d1/poc.py").returncode, 2)
+        self.assertIn("1 open | 0 verified", self.g("status").stdout)
+        self.assertEqual(self.reported(), [])
+
+    def test_the_author_cannot_rewrite_a_verified_claim(self):
+        self.ok("amend", "--id", "d1", "--impact", "full takeover", "--actor", "w1")
+        self.assertEqual(self.reported(), [])
+        self.verify("d1", "evidence/parsed/replay2.txt")
+        self.assertEqual(self.reported(), ["d1"])
+
+    def test_an_independent_downgrade_keeps_the_verification(self):
+        self.ok("amend", "--id", "d1", "--severity", "medium", "--impact", "less", "--actor", "coordinator")
+        self.assertEqual(self.reported(), ["d1"])
+
+    def test_severity_above_its_vector_cannot_ship(self):
+        r = self.ok("amend", "--id", "d1", "--severity", "critical", "--actor", "coordinator")
+        self.assertIn("above its CVSS vector", r.stdout)
+        self.assertEqual(self.reported(), [])
+
+    def test_a_script_edited_after_verification_is_held_back(self):
+        self.file("pocs/d1/poc.py", "changed\n")
+        r = self.ok("render", "--json")
+        self.assertEqual(json.loads(r.stdout), [])
+        self.assertIn("d1", r.stderr)
+        self.assertIn("poc script changed", r.stderr)
+
+    def test_the_workers_own_file_is_not_a_fresh_replay(self):
+        self.finding("Second bug on /v1/orders")
+        self.poc("d2")
+        self.ok("poc-run", "--id", "d2", "--script", "pocs/d2/poc.py")
+        r = self.g("verify", "--id", "d2", "--evidence", "evidence/raw/../raw/worker.txt", "--repro", "curl x", "--actor", "verifier")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fresh", r.stderr)
+
+    def test_poc_is_not_executed_against_an_out_of_scope_asset(self):
+        self.finding("Bug elsewhere on /x", asset="a2")
+        self.poc("d2")
+        r = self.g("poc-run", "--id", "d2", "--script", "pocs/d2/poc.py")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("scope", r.stderr)
+        self.assertEqual(list((self.ws / "evidence" / "poc").glob("d2_*")), [])
+
+    def test_a_retracted_finding_is_no_longer_verified(self):
+        self.ok("reject", "--id", "d1", "--reason", "wrong", "--force")
+        self.assertEqual(self.reported(), [])
+        self.assertFalse(json.loads((self.ws / "graph" / "state.json").read_text())["nodes"]["d1"]["verified"])
+
+
+class ReportReaderTest(VerifiedWorkspace):
+    def build(self):
+        return subprocess.run([sys.executable, str(BUILDER), str(self.ws)], capture_output=True, text=True)
+
+    def test_html_report_carries_the_verified_finding_in_full_and_nothing_else(self):
+        self.finding("Unproven OPEN-LEAD on /v1/a")
+        self.finding("Wrong REJECTED-LEAD on /v1/b")
+        self.ok("reject", "--id", "d3", "--reason", "no")
+        self.ok("render", "--json", "--out", "reports/findings.json")
+        r = self.build()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        page = (self.ws / "reports" / "report.html").read_text()
+        for expected in ("STEP-MARKER", "PREREQ-MARKER", "app.py:3", "pocs/d1/poc.py", "acme.test", "1 verified findings"):
+            self.assertIn(expected, page)
+        self.assertNotIn("LEAD", page)
+
+    def test_html_report_refuses_findings_older_than_the_graph(self):
+        self.assertNotEqual(self.build().returncode, 0)
+        self.ok("render", "--json", "--out", "reports/findings.json")
+        self.ok("reject", "--id", "d1", "--reason", "wrong", "--force")
+        r = self.build()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("render --json", r.stdout + r.stderr)
+
+    def test_show_lists_what_a_node_produced(self):
+        self.ok("goal", "add", "--title", "G")
+        self.ok("intent-add", "--title", "I", "--goal", "g1")
+        self.assertIn("children: i1", self.ok("show", "--id", "g1").stdout)
 
 
 class ReconToolkitTest(unittest.TestCase):

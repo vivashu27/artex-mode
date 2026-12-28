@@ -1,9 +1,44 @@
 """Coverage ledger queries: what has been done, what is owed, what needs a human decision."""
 import json
 
-from .db import attrs_of
+from .db import now
 
 STEPS = ["resolve", "ports", "probe", "browse", "urls", "js", "screenshot", "test"]
+RETRYABLE = ("pending", "failed", "skipped")
+
+
+def _applies(cfg, type_, step):
+    """False when config.json switches the step off for this asset type, so nothing can ever settle it."""
+    if step == "ports":
+        return cfg.get("ports_enabled", True)
+    if step == "screenshot":
+        return cfg.get("screenshots", False)
+    if (type_, step) == ("ip", "probe"):
+        return cfg.get("probe_ips", True)
+    return step != "test"       # testing is the hunter's step, not the pipeline's
+
+
+def owed(conn, cfg, statuses=RETRYABLE):
+    """{(asset type, step): count} still owed on in-scope assets. verify, gaps and the feedback rounds all read this rule."""
+    rows = conn.execute("SELECT a.type, c.step, COUNT(*) FROM coverage c JOIN assets a ON a.id=c.asset_id "
+                        f"WHERE c.status IN ({','.join('?' * len(statuses))}) AND a.scope_status IN ('in','derived') GROUP BY a.type, c.step", statuses)
+    return {(t, step): n for t, step, n in rows if _applies(cfg, t, step)}
+
+
+def follow_scope(conn):
+    """Bring the ledger in line with every asset's current scope_status: out and unknown assets owe nothing, assets
+    that came (back) into scope owe their steps again."""
+    ts = now()
+    conn.execute("UPDATE coverage SET status='excluded', detail='scope_unknown', updated_at=? WHERE status IN ('pending','failed','skipped') "
+                 "AND asset_id IN (SELECT id FROM assets WHERE scope_status='unknown')", (ts,))
+    conn.execute("UPDATE coverage SET status='excluded', detail='out_of_scope', updated_at=? WHERE status IN ('pending','failed','skipped') "
+                 "AND asset_id IN (SELECT id FROM assets WHERE scope_status='out')", (ts,))
+    # ingest records which rule excluded an asset: 'out_of_scope:<pattern>'
+    conn.execute("UPDATE coverage SET status='pending', detail='re-queued: scope now in/derived', updated_at=? WHERE status='excluded' "
+                 "AND (detail='scope_unknown' OR detail LIKE 'out_of_scope%') AND asset_id IN (SELECT id FROM assets WHERE scope_status IN ('in','derived'))", (ts,))
+    # unresolved hosts owe nothing downstream
+    conn.execute("UPDATE coverage SET status='negative', detail='unresolved', updated_at=? WHERE step IN ('probe','urls') AND status='pending' "
+                 "AND asset_id IN (SELECT asset_id FROM coverage WHERE step='resolve' AND status='negative')", (ts,))
 
 
 def summary(conn):
@@ -29,15 +64,15 @@ def session_steps(conn):
     return [r[0] for r in conn.execute("SELECT DISTINCT step FROM coverage WHERE step LIKE 'browse@%' ORDER BY step")]
 
 
-def gaps(conn, limit=500):
+def gaps(conn, cfg, limit=500):
     """Everything that stands between 'discovered' and 'fully covered'. Each bucket is actionable."""
     g = {}
     g["owed"] = {}
     for step in [st for st in STEPS if st != "test"] + session_steps(conn):
-        g["owed"][step] = _rows(conn,
+        g["owed"][step] = [r for r in _rows(conn,
             "SELECT a.type, a.canonical, a.scope_status, c.status, c.detail FROM coverage c JOIN assets a ON a.id=c.asset_id "
             "WHERE c.step=? AND c.status IN ('pending','failed','skipped') AND a.scope_status IN ('in','derived') "
-            "ORDER BY c.status, a.canonical LIMIT ?", (step, limit))
+            "ORDER BY c.status, a.canonical", (step,)) if _applies(cfg, r["type"], step)][:limit]
     g["scope_unknown"] = _rows(conn,
         "SELECT type, canonical, apex, first_seen_run, "
         "(SELECT GROUP_CONCAT(DISTINCT tool) FROM observations o WHERE o.asset_id=a.id) AS found_by "

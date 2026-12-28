@@ -113,9 +113,19 @@ worker's file is not verification.
 
 - without both `--evidence` and `--repro`
 - when the evidence path is missing or empty
+- when that file is already on the finding (the worker's file or a gate transcript)
 - when the actor is the same as the finding's worker (self-verification)
 - when `review` still has any blocker, including a failed/stale POC gate
 - for a rejected finding
+
+Verified lasts only while the gate holds. The engine re-opens the finding when a
+later `poc-run` fails, when an amend breaks a rule (a severity above its CVSS
+vector), or when the finding's own author amends the claim. `render` re-checks
+every verified finding and prints `HELD BACK dN: <reason>` instead of shipping one
+whose script, evidence or scope changed. Clear the reason, then `verify` again
+with a new replay.
+
+`poc-run` refuses to execute when the finding's assets are out of scope.
 
 ## 5. Reject false positives explicitly
 

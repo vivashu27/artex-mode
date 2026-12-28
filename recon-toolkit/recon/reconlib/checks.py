@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 from . import canon
 from .db import now, add_observation, asset_id as mk_id
 from .runner import run_tool, which
+from .scope import may_contact
 from . import browser as browserm
 
 BLOCK_TITLES = browserm.BLOCK_TITLES
@@ -116,8 +117,7 @@ def check_source_maps(ctx):
         if not base:
             continue
         full = urljoin(base, m.group(1))
-        st, _ = ctx.scope.classify_url(full)
-        if st in ("in", "derived") or canon.apex_of(canon.canon_url(full)[1], ctx.roots) in ctx.roots:
+        if may_contact(ctx, full):
             cands[full] = base
     if not cands:
         ctx.log("checks: no in-scope source maps referenced")
@@ -222,6 +222,8 @@ def check_platform_paths(ctx):
     for host in sorted(aem_hosts)[:5]:
         for pth in AEM_PATHS:
             u = f"https://{host}{pth}"
+            if not may_contact(ctx, u):
+                continue
             r = run_tool(ctx, "checks", "curl", ["-sS", "-m", "15", "-A", browserm.user_agent(ctx.cfg), "-w", "\n%{http_code} %{content_type}", u],
                          out_name=f"aem.{hashlib.md5(u.encode()).hexdigest()[:10]}", timeout=30)
             if not r.ok:

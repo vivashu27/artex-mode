@@ -12,16 +12,17 @@ import urllib.request
 from pathlib import Path
 
 from . import canon
+from .coverage import RETRYABLE
 from .db import set_coverage, upsert_asset, attrs_of, now, previous_run_id, asset_id as mk_id, add_relation
 from .ingest import (register_domain, register_ip, register_url, ingest_hostlist, ingest_crtsh_json, ingest_certspotter_json,
                      ingest_dnsx_json, ingest_naabu_json, ingest_httpx_json, ingest_urllist,
                      ingest_katana_jsonl, ingest_gowitness_jsonl)
 from .runner import run_tool, which, log, tool_version
+from .scope import may_contact, url_prefix
 from . import browser as browserm
 from .ingest import register_service, ensure_pending as _ensure_pending
 
 STAGES = ["seeds", "discover", "passive", "brute", "resolve", "ports", "probe", "browse", "urls", "js", "checks", "screenshots", "reconcile"]
-RETRYABLE = ("pending", "failed", "skipped")
 DEFAULT_RESOLVERS = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "208.67.222.222"]
 
 
@@ -179,7 +180,7 @@ def _find_wordlist(ctx):
 # ---------------------------------------------------------------------------
 
 def _repair_ledger(ctx):
-    """Idempotent consistency fixes so old databases pick up ledger rule changes."""
+    """Idempotent: ledger rows follow the config switches. Scope changes are coverage.follow_scope's job."""
     c = ctx.conn
     if not ctx.cfg.get("screenshots", False):
         c.execute("UPDATE coverage SET status='excluded', detail='config:screenshots=false', updated_at=datetime('now') WHERE step='screenshot' AND status IN ('pending','failed','skipped')")
@@ -189,21 +190,6 @@ def _repair_ledger(ctx):
         c.execute("UPDATE coverage SET status='excluded', detail='config:ports_enabled=false', updated_at=datetime('now') WHERE step='ports' AND status IN ('pending','failed','skipped')")
     else:
         c.execute("UPDATE coverage SET status='pending', detail='re-queued: ports enabled', updated_at=datetime('now') WHERE step='ports' AND status='excluded' AND detail='config:ports_enabled=false'")
-    # unresolved hosts owe nothing downstream
-    c.execute("UPDATE coverage SET status='negative', detail='unresolved', updated_at=datetime('now') WHERE step IN ('probe','urls') "
-              "AND status='pending' AND asset_id IN (SELECT asset_id FROM coverage WHERE step='resolve' AND status='negative')")
-    # derive scope for children of in-scope parents (ip <- domain, service/url <- ip/domain)
-    for _ in range(3):
-        n = c.execute("UPDATE assets SET scope_status='derived' WHERE scope_status='unknown' AND id IN ("
-                      "SELECT r.dst_id FROM relations r JOIN assets p ON p.id=r.src_id WHERE p.scope_status IN ('in','derived') "
-                      "AND r.rel IN ('resolves_to','has_service','serves_url'))").rowcount
-        if not n:
-            break
-    # scope changes: assets now 'out' get excluded; assets now 'in' that were excluded for scope reasons get re-queued
-    c.execute("UPDATE coverage SET status='excluded', detail='out_of_scope', updated_at=datetime('now') WHERE status IN ('pending','failed','skipped') "
-              "AND asset_id IN (SELECT id FROM assets WHERE scope_status='out')")
-    c.execute("UPDATE coverage SET status='pending', detail='re-queued: scope now in', updated_at=datetime('now') WHERE status='excluded' "
-              "AND detail IN ('scope_unknown') AND asset_id IN (SELECT id FROM assets WHERE scope_status IN ('in','derived'))")
     c.commit()
 
 
@@ -573,6 +559,8 @@ def stage_urls(ctx):
                 n, per_host = ingest_urllist(ctx, res.stdout_path, tool, "urls", maxh)
                 for r in rs:
                     c = per_host.get(r["canonical"], 0)
+                    if not c and res.partial:
+                        continue        # timed out before reaching this host; stays pending
                     set_coverage(ctx.conn, r["id"], "urls", "done" if c else "negative", ctx.run_id, res.note(f"{tool}:{c}" + (":truncated" if c > maxh else "")))
                 ctx.log(f"urls: {tool} {target}: {n} urls")
             else:
@@ -587,16 +575,25 @@ def stage_urls(ctx):
         urows = []
     if urows:
         inputs = {r["canonical"]: r["id"] for r in urows}
-        inp = _write_list(ctx, "urls", "katana-input.txt", sorted(inputs))
+        # -dr: katana follows redirects without a scope check, so allowed redirect targets are crawled as inputs instead
+        hops = {r[0] for aid in inputs.values() for r in ctx.conn.execute(
+            "SELECT d.canonical FROM relations r JOIN assets d ON d.id=r.dst_id WHERE r.src_id=? AND r.rel='redirects_to'", (aid,))}
+        inp = _write_list(ctx, "urls", "katana-input.txt", sorted(set(inputs) | {u for u in hops if may_contact(ctx, u)}))
         args = ["-list", str(inp), "-jsonl", "-silent", "-d", str(ctx.cfg.get("katana_depth", 2)), "-jc", "-kf", "all",
                 "-c", _threads(ctx), "-rl", str(ctx.cfg.get("rate_limit", 50)), "-timeout", "10", "-retry", "1",
-                "-ct", str(ctx.cfg.get("katana_duration", "20m"))]
+                "-ct", str(ctx.cfg.get("katana_duration", "20m")),
+                "-fs", "fqdn", "-do", "-dr"]    # request only the input's own host; other hosts are reported, not fetched
+        for rule in ctx.scope.rules:
+            if rule.direction == "out" and rule.kind == "url":
+                args += ["-cos", "^" + re.escape(url_prefix(rule.pattern)).replace(",", r"\x2c")]    # katana splits this flag on commas
         res = run_tool(ctx, "urls", "katana", args, out_name="katana", output_file_flag="-o", timeout=ctx.cfg.get("katana_timeout", 7200))
         if res.usable:
             n, per_host = ingest_katana_jsonl(ctx, res.stdout_path, "katana", "urls", maxh)
             for u, aid in inputs.items():
                 h = canon.canon_url(u)[1]
                 c = per_host.get(h, 0)
+                if not c and res.partial:
+                    continue            # timed out before reaching this host; stays pending
                 set_coverage(ctx.conn, aid, "urls", "done" if c else "negative", ctx.run_id, res.note(f"katana:{c}"))
             ctx.log(f"urls: katana: {n} hits, {len(per_host)} hosts, from {len(inputs)} live targets")
         else:
@@ -791,7 +788,6 @@ def _browse_role(ctx, role, mode):
     per_pattern = int(ctx.cfg.get("browse_per_pattern", 4))
     budget = int(ctx.cfg.get("browse_budget_ms", 15000)) / 1000.0
     want_shots = bool(ctx.cfg.get("screenshots", False))
-    apexes = set(ctx.cfg.get("link_scope_apexes") or ctx.roots)
     if role == "anon":
         profile = ctx.run_dir / "chrome-profile"
     else:
@@ -952,7 +948,7 @@ def _browse_role(ctx, role, mode):
                     continue
                 if lc[0].count("/") > 8 or len(lc[0]) > 300:
                     continue
-                if canon.apex_of(lc[1], apexes) in apexes and depth < depth_max:
+                if depth < depth_max and may_contact(ctx, lu, referrer=url):
                     follow.append(lu)
             from .db import upsert_param
             for f in dom["forms"]:
@@ -1104,7 +1100,7 @@ def stage_reconcile(ctx, stages_run=()):
     conn.execute("INSERT INTO run_diffs(run_id,prev_run_id,kind,asset_id,detail,at) VALUES(?,?,?,?,?,?)",
                  (ctx.run_id, prev, "new_relation", None, f"{newrel} new relations", ts))
     conn.commit()
-    gaps = cov.gaps(conn)
+    gaps = cov.gaps(conn, ctx.cfg)
     (ctx.run_dir / "gaps.json").write_text(json.dumps(gaps, indent=2, default=str))
     report = export.render_report(conn, ctx.program, ctx.run_id, prev, gaps)
     (ctx.run_dir / "report.md").write_text(report)
