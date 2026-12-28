@@ -2,9 +2,10 @@
 """Starter for the self-contained HTML report (reports/report.html).
 
 Copy to WS/bin/build_report_html.py, fill the narrative blocks below per
-engagement, run:  python3 WS/bin/build_report_html.py WS
-Reads graph/state.json; every count and evidence path comes from the graph,
-so re-run it after each round. Detail on sections and layout pitfalls is in
+engagement, then after each round run:
+  python3 <skill>/scripts/artex_graph.py --workspace WS render --json --out reports/findings.json
+  python3 WS/bin/build_report_html.py WS
+Findings come from that export (verified only), coverage from graph/state.json. Detail on sections and layout pitfalls is in
 references/reporting.md ("HTML report deliverable").
 """
 import html
@@ -34,9 +35,13 @@ ADVISORY_HTML = ""   # unresolved KEV / version-unknown callout(s), raw HTML
 MISCONFIG = []  # [(title, "one-line html observation"), ...]
 # -----------------------------------------------------------------------------
 
-state = json.loads((WS / "graph" / "state.json").read_text())
-NODES = state["nodes"]
-ASSETS = state["assets"]
+STATE = WS / "graph" / "state.json"
+FINDINGS = WS / "reports" / "findings.json"
+if not FINDINGS.is_file() or FINDINGS.stat().st_mtime < STATE.stat().st_mtime:
+    raise SystemExit(f"{FINDINGS} is missing or older than the graph; run: "
+                     f"artex_graph.py --workspace {WS} render --json --out reports/findings.json")
+state = json.loads(STATE.read_text())
+fl = json.loads(FINDINGS.read_text())
 COV = state.get("coverage", [])
 DATE_FROM = state.get("engagement", {}).get("date_from", "")
 DATE_TO = state.get("engagement", {}).get("date_to", "")
@@ -45,17 +50,11 @@ E = html.escape
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
-def av(a):
-    x = ASSETS.get(a) if isinstance(ASSETS, dict) else next((y for y in ASSETS if y.get("id") == a), None)
-    return x.get("value") if x else a
-
-
 def badge(sev):
     s = (sev or "info").lower()
     return f'<span class="badge {s}">{E(sev.capitalize() if s != "info" else "Info")}</span>'
 
 
-fl = [n for n in NODES.values() if n.get("type") == "finding"]
 fl.sort(key=lambda f: (SEV_ORDER.get((f.get("severity") or "info").lower(), 9),
                        -(f.get("cvss_score") or 0), f["id"]))
 FID = {f["id"]: f"F-{i + 1:02d}" for i, f in enumerate(fl)}
@@ -73,8 +72,8 @@ def card(f):
     cvss_row = f"{score} &middot; <code>{E(vec)}</code>" if vec else "Not scored (informational)"
     rem = "".join(f"<li>{r}</li>" for r in REMED.get(fid, ["TODO: numbered, component-specific remediation"]))
     refs = "".join(f"<li>{E(r)}</li>" for r in REFS.get(fid, ["TODO: CWE / vendor advisory"]))
-    prereq = "".join(f"<li>{E(s)}</li>" for s in f.get("poc_prereq", []))
-    steps = "".join(f"<li>{E(s)}</li>" for s in f.get("poc_step", []))
+    prereq = "".join(f"<li>{E(s)}</li>" for s in f["poc_prereqs"])
+    steps = "".join(f"<li>{E(s)}</li>" for s in f["poc_steps"])
     ev = "".join(f"<li><code>{E(p)}</code></li>" for p in f.get("evidence", []))
     desc = DESC.get(fid) or E(f.get("impact", ""))
     return f"""
@@ -83,9 +82,11 @@ def card(f):
         <h3>{E(f.get('title', ''))}</h3></div>
         <div class="head-right">{badge(f.get('severity'))}<div class="score">{head_score}</div></div></div>
       <table class="kv">
-        <tr><th>Asset</th><td><code>{E('; '.join(av(a) for a in f.get('assets', [])))}</code></td></tr>
+        <tr><th>Asset</th><td><code>{E('; '.join(f['assets']))}</code></td></tr>
         <tr><th>Class</th><td>{E(f.get('cls', ''))}</td></tr>
         <tr><th>CVSS</th><td>{cvss_row}</td></tr>
+        <tr><th>Code</th><td><code>{E('; '.join(f['code_locs']) or 'n/a')}</code></td></tr>
+        <tr><th>Executable POC</th><td><code>{E(f['poc'])}</code></td></tr>
         <tr><th>Proof basis</th><td>{E(f.get('proof_basis', ''))} &middot; {E(f.get('status', ''))}</td></tr>
       </table>
       <h4>Description</h4><p>{desc}</p>
@@ -104,7 +105,7 @@ rows = "".join(
     f'<tr><td><a href="#{FID[f["id"]]}">{FID[f["id"]]}</a></td><td><code>{E(f["id"])}</code></td>'
     f'<td>{E(f.get("title", ""))}</td><td>{badge(f.get("severity"))}</td>'
     f'<td>{E(str(f.get("cvss_score"))) if f.get("cvss_vector") else "&ndash;"}</td>'
-    f'<td><code>{E(av(f.get("assets", ["?"])[0]))}</code></td></tr>'
+    f'<td><code>{E((f["assets"] or ["?"])[0])}</code></td></tr>'
     for f in fl)
 cards = "".join(card(f) for f in fl)
 svc_rows = "".join(f"<tr><td><code>{E(ip)}</code></td><td>{E(h)}</td><td>{E(p)}</td><td>{E(s)}</td><td>{E(n)}</td></tr>"

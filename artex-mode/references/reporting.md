@@ -37,8 +37,9 @@ Severity is the CVSS 3.1 base band, not an adjective. Compute it, do not type it
       --cvss-vector "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"
 
 The CLI computes the score (8.1, High) and warns when `--severity` disagrees with
-the vector, so a Critical can never carry a 6.1 vector into the report. `validate`
-repeats the mismatch if one slips through.
+the vector. A severity above its vector blocks `verify` and `render`, so a Critical
+can never carry a 6.1 vector into the report. A severity below it is allowed: that
+is how a finding is amended down.
 
 Vector discipline:
 
@@ -267,7 +268,7 @@ line; numbered Recommendation; References (NVD CVE URLs, CWE URL). Derive the
 reproduction command from the finding's `repro` field and the port from its
 title or `repro`, not a guess.
 
-Build it with python-docx from `graph/state.json` and the host map, mapping
+Build it with python-docx from `render --json` and the host map, mapping
 severities so no Medium/Low rows enter the findings table. Sanitize raw banner
 bytes before `add_run`: lxml raises ValueError on C0 control characters (keep
 only tab/LF/CR), so strip with a regex after reading evidence. The template's cover
@@ -281,9 +282,12 @@ dedupe evidence paths when rendering so the same file is not listed twice.
 
 When the operator asks for a report "as HTML" (commonly "all findings, versions
 and misconfigurations"), generate one self-contained file `reports/report.html`
-from `graph/state.json` with a builder script kept in `WS/bin/` so the report can
-be regenerated after the next round. `templates/html-report-builder.py` is the
-starter (inline CSS, no external assets, print-friendly). Sections, in order:
+with a builder script kept in `WS/bin/` so the report can be regenerated after the
+next round. `templates/html-report-builder.py` is the starter (inline CSS, no
+external assets, print-friendly). It reads findings from `render --json --out
+reports/findings.json` and refuses an export older than the graph, so run that
+first. No report format reads findings from `graph/state.json` directly: the export
+is what applies the verified-only rule. Sections, in order:
 
     Hero              title, client, target, scope, testing window (UTC), generated time, classification
     Nav               anchor links (sticky)

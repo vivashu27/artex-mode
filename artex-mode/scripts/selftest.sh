@@ -168,6 +168,35 @@ grep -q "#### Executable POC" "$WS/reports/draft-findings.md" || fail "render mi
 grep -q "POC gate:" "$WS/reports/draft-findings.md" || fail "render missing POC gate line"
 "${G[@]}" show --id d1 --pack | grep -q "cvss_vec" || fail "show does not expose the CVSS vector"
 
+# verified lasts only while the gate holds
+"${G[@]}" review --id d2 | grep -q "BLOCKED.*above its CVSS vector" || fail "overstated severity not blocked"
+if "${G[@]}" verify --id d1 --evidence evidence/raw/w2_a.txt --repro "curl x" --actor verifier 2>/dev/null; then
+  fail "verify accepted the worker's own file as a fresh replay"
+fi
+if "${G[@]}" render --json --include-unverified >/dev/null 2>&1; then fail "render --json exported unverified findings"; fi
+cp "$WS/pocs/d1/poc.py" "$WS/poc.bak"; echo "# edited" >> "$WS/pocs/d1/poc.py"
+out=$("${G[@]}" render --json 2>&1)
+echo "$out" | grep -q "HELD BACK d1: poc script changed" || fail "stale PoC script not held back"
+cp "$WS/poc.bak" "$WS/pocs/d1/poc.py"
+"${G[@]}" amend --id d1 --impact "cross-tenant read of name and email" --actor w2 | grep -q "REOPENED" \
+  || fail "author amend kept the verification"
+printf 'fresh 2\n' > "$WS/evidence/parsed/v2.txt"
+"${G[@]}" verify --id d1 --evidence evidence/parsed/v2.txt --repro "curl x" --actor verifier >/dev/null
+sed 's/if mode == "attack":/if False:/' "$WS/poc.bak" > "$WS/pocs/d1/broken.py"
+out=$("${G[@]}" poc-run --id d1 --script pocs/d1/broken.py) && fail "broken PoC passed the gate"
+echo "$out" | grep -q "d1 REOPENED" || fail "failed poc-run kept the verification"
+"${G[@]}" poc-run --id d1 --script pocs/d1/poc.py >/dev/null
+printf 'fresh 3\n' > "$WS/evidence/parsed/v3.txt"
+"${G[@]}" verify --id d1 --evidence evidence/parsed/v3.txt --repro "curl x" --actor verifier >/dev/null
+
+# a PoC never runs against an asset outside the engagement scope
+off=$("${G[@]}" asset-add --type root_domain --value other.test | awk '{print $1}')
+out=$("${G[@]}" add --type finding --title "off scope probe" --parent i2 --asset "$off" --severity low \
+  --class CWE-200 --evidence evidence/raw/w2_a.txt --actor w2)
+off_id=$(echo "$out" | awk '{print $1}')
+if "${G[@]}" poc-run --id "$off_id" --script pocs/d1/poc.py 2>"$WS/off.err"; then fail "poc-run executed out of scope"; fi
+grep -q "not in engagement.scope" "$WS/off.err" || fail "out-of-scope poc-run refused for another reason"
+
 # a high finding with no measured impact is flagged at write time
 out=$("${G[@]}" add --type finding --title "unquantified" --parent i2 --asset a2 \
   --severity high --class CWE-200 --evidence evidence/raw/w2_a.txt --actor w2)

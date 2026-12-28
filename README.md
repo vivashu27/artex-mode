@@ -89,6 +89,8 @@ bundle were intentionally excluded.
   class without a reason, is recorded but counted as a gap, so an untested surface can never
   read as a clean one in the report.
 - `amend` is the only way to correct a claim; it journals the before and after.
+- Verified is re-checked, not remembered: a failed re-run, an edited script or an amend by the
+  finding's own author takes it out of the report until it is verified again.
 - `validate` reports dangling evidence paths, unmeasured High findings, goals met without
   evidence, and coverage gaps before anything reaches a client.
 

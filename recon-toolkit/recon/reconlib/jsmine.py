@@ -15,8 +15,10 @@ from . import canon
 from .db import set_coverage, ensure_pending, add_relation, upsert_asset, attrs_of, asset_id as mk_id, now, upsert_param, add_observation
 from .ingest import register_domain, register_url
 from .runner import run_tool, which
+from .scope import may_contact
 from . import browser as browserm
 
+MAX_REDIRECTS = 5
 SCRIPT_RE = re.compile(r"\.(m?js)(\?|$)", re.I)
 
 
@@ -29,20 +31,20 @@ def is_script(row):
 
 def _fetch_script(ctx, url, out_dir, name):
     out_dir.mkdir(parents=True, exist_ok=True)
-    r = run_tool(ctx, "js", "curl", ["-sS", "-L", "--max-time", "60", "--compressed", "-A", browserm.user_agent(ctx.cfg), "-w", "\n%{http_code}", url],
-                 out_name=name, timeout=80)
-    if not r.ok or not r.stdout_path or not r.stdout_path.exists():
-        return None, None
-    data = r.stdout_path.read_bytes()
-    nl = data.rfind(b"\n")
-    status = None
-    if nl != -1:
-        try:
-            status = int(data[nl + 1:].strip() or 0)
-        except ValueError:
-            pass
-        data = data[:nl]
-    return data, status
+    for _ in range(MAX_REDIRECTS + 1):      # curl -L would follow a redirect to any host
+        if not may_contact(ctx, url):
+            ctx.log(f"js: {url} is outside scope - not fetched", "WARN")
+            return None, None
+        r = run_tool(ctx, "js", "curl", ["-sS", "--max-time", "60", "--compressed", "-A", browserm.user_agent(ctx.cfg), "-w", "\n%{http_code} %{redirect_url}", url],
+                     out_name=name, timeout=80)
+        if not r.ok or not r.stdout_path or not r.stdout_path.exists():
+            return None, None
+        data, _, tail = r.stdout_path.read_bytes().rpartition(b"\n")
+        code, _, target = tail.decode("utf-8", "replace").partition(" ")
+        if not target:
+            return data, int(code) if code.isdigit() else None
+        url = target
+    return None, None
 
 
 def _save(data, bodies_dir, ext="js"):
@@ -65,16 +67,18 @@ def _page_parent(ctx, script_uid):
 # ---------------------------------------------------------------------------
 
 def _jsluice_urls(ctx, files_by_script, version_tags):
-    """files_by_script: {script_uid: [(path, resolve_base)]}. Runs jsluice once per batch; returns mined count."""
+    """files_by_script: {script_uid: [(path, resolve_base)]}. Runs jsluice once per batch; returns (mined count,
+    uids whose run failed)."""
+    total, failed = 0, set()
     if not which("jsluice"):
-        return None
-    total = 0
+        return total, failed
     # one jsluice invocation per resolve base keeps -R correct; batch files per script
     for uid, items in files_by_script.items():
         paths = [str(p) for p, _ in items]
         base = items[0][1]
         r = run_tool(ctx, "js", "jsluice", ["urls", "-u", "-c", "4", "-R", base] + paths, out_name="jsluice-urls." + uid, timeout=600)
         if not r.ok:
+            failed.add(uid)
             continue
         parent = _page_parent(ctx, uid)
         seen = set()
@@ -110,7 +114,7 @@ def _jsluice_urls(ctx, files_by_script, version_tags):
                 upsert_param(ctx.conn, bid, "body", b, None, j.get("method") or "POST", ctx.run_id)
             total += 1
         ctx.conn.commit()
-    return total
+    return total, failed
 
 
 def _jsluice_secrets(ctx, files_by_script):
@@ -165,7 +169,7 @@ def _xnlinkfinder(ctx, bodies_dirs):
                     pass
     if not n_files:
         return 0
-    apexes = ",".join(ctx.cfg.get("link_scope_apexes") or ctx.roots)
+    apexes = ",".join(sorted(ctx.scope.link_apexes(ctx.cfg)))
     r = run_tool(ctx, "js", "xnLinkFinder", ["-i", str(stage_dir), "-sp", apexes, "-sf", apexes, "-o", str(out / "links.txt"), "-op", str(out / "params.txt"),
                                                 "-owl", str(out / "wordlist.txt"), "-orig", "-nwlpl", "-d", "1", "-m", "95"], out_name="xnlinkfinder", timeout=3600)
     n = 0
@@ -311,11 +315,14 @@ def stage_js(ctx):
             files_by_script.setdefault(r["id"], []).extend(files)
         done += 1
     # mine everything collected this run
-    mined = _jsluice_urls(ctx, files_by_script, version_tags) or 0
+    mined, failed = _jsluice_urls(ctx, files_by_script, version_tags)
     secrets = _jsluice_secrets(ctx, files_by_script)
     xnl = _xnlinkfinder(ctx, [bodies_dir, ctx.raw_dir / "browse" / "bodies"] + [d for d in (ctx.raw_dir / "js" / "waymore").glob("*") if d.is_dir()])
     for r in todo[:max_scripts]:
         n_files = len(files_by_script.get(r["id"], []))
+        if r["id"] in failed:
+            set_coverage(ctx.conn, r["id"], "js", "failed", ctx.run_id, "jsluice failed")
+            continue
         set_coverage(ctx.conn, r["id"], "js", "done" if n_files else "negative", ctx.run_id, f"files:{n_files}" if n_files else "no-body-fetched")
     ctx.conn.commit()
     left = len(todo) - min(len(todo), max_scripts)

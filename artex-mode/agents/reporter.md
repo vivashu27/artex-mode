@@ -146,8 +146,8 @@ bad reports than any checklist.
     id,title,severity,cvss,vector,class,asset,status,measured,evidence
     F-01,BOLA on profile read,high,8.1,CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N,CWE-639,https://api.acme.test/v1/users/{id},verified,"2 of 2 swapped ids returned a foreign tenant row",evidence/parsed/verify_d1.txt
 
-Generate it from the graph with a small script, not by hand, so quoting is
-correct. A hand-typed CSV drifts from the report within one revision.
+Generate it from `render --json` with a small script, not by hand, so quoting is
+correct and only verified findings are in it. A hand-typed CSV drifts from the report within one revision.
 
 ## Done
 

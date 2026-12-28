@@ -188,7 +188,10 @@ page `-mentions->` host, page `-redirects_to->` url. `recon export --format neo4
 ## Scope semantics
 
 - `*.example.com` matches all subdomains and (by default) the apex. `example.com` alone matches only the apex.
-- `[out]` / `!` always wins over `[in]`.
+- `[out]` / `!` always wins over `[in]`, including an excluded host over an included URL on it.
+- Everything a stage follows or fetches passes one check (`may_contact` in `reconlib/scope.py`): crawled links, script
+  downloads and each of their redirects, source maps, platform paths. katana stays on its input's host and does not follow
+  redirects. Not covered: requests Chrome makes by itself while loading an allowed page (subresources, page redirects).
 - `in` = matched an in rule. `out` = matched an out rule. `derived` = inherited from an in-scope parent (an IP a
   host resolves to, a port on that IP, a URL on that host). `unknown` = no rule matched; it is kept, resolved, and
   reported for a human decision, but never probed, crawled or scanned.
